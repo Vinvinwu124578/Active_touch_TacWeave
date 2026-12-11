@@ -1,59 +1,28 @@
-"""UR5/TacTip backend using the repository's saved MuJoCo scene."""
+"""UR5 inverse kinematics, position tracking and checked retreat."""
 from __future__ import annotations
 
 from functools import lru_cache
-from pathlib import Path
 import xml.etree.ElementTree as ET
 
 import mujoco as mj
 import numpy as np
 
-from .env import ActiveTouchEnv, DT, PARK, mjcf
-from .scene import asset_root, robot_scene
+from .config import CARTESIAN_STEP_M, PHYSICS_STEP_S, TABLE_HALF_M
+from .motion import ActiveTouchEnv, PARK
+from .scene import robot_scene
 
 
-DEFAULT_TEMPLATE = None
 JOINTS = tuple("ur5_" + name + "_joint" for name in
                ("base", "shoulder", "elbow", "wrist_1", "wrist_2", "wrist_3"))
 HOME = np.array([.166827, -2.16515, -1.64365, -.90317, 1.57315, 1.74001])
 TIP = "ur5_ur5_collision_tactip_tip_link_0_collision"
 
 
-def resolve_mesh(filename, template):
-    path = template.parent / filename
-    if path.is_file():
-        return path.resolve()
-    relative = filename.replace("\\", "/")
-    marker = "/tactile_gym/assets/"
-    if marker in relative:
-        relative = relative.split(marker, 1)[1]
-    if relative.startswith("robot_assets/"):
-        path = asset_root() / relative
-        if path.is_file():
-            return path.resolve()
-    raise FileNotFoundError(f"Missing mesh {filename} for {template}")
-
-
-@lru_cache(maxsize=4)
-def template_text(path):
-    root = robot_scene() if path is None else ET.parse(path).getroot()
+@lru_cache(maxsize=1)
+def template_text():
+    root = robot_scene()
     world = root.find("worldbody")
-    old = world.find("body[@name='object']")
     arm = world.find("body[@name='ur5_world']")
-    if arm is None:
-        raise ValueError("Expected the repository UR5+TacTip scene")
-    asset = root.find("asset")
-    object_meshes = set()
-    if old is not None:
-        object_meshes = {g.get("mesh") for g in old.iter("geom")}
-        world.remove(old)
-    for m in list(asset.findall("mesh")):
-        if m.get("name") in object_meshes:
-            asset.remove(m)
-            continue
-        filename = m.get("file")
-        if filename and path is not None:
-            m.set("file", resolve_mesh(filename, path).as_posix())
     arm.set("pos", ".31 -.40 -.06")
     for body in arm.iter("body"):
         body.set("gravcomp", "1")
@@ -74,10 +43,10 @@ def template_text(path):
         kp, kv, lim = (1300, 58, 150) if i < 3 else (520, 28, 36)
         ET.SubElement(act, "position", name=f"position_{name}", joint=name,
                       kp=str(kp), kv=str(kv), forcerange=f"-{lim} {lim}")
-    root.find("option").attrib.update(gravity="0 0 -9.81", timestep=str(DT), integrator="implicitfast")
+    root.find("option").attrib.update(gravity="0 0 -9.81", timestep=str(PHYSICS_STEP_S), integrator="implicitfast")
     root.set("model", "tacweave_active_touch_ur5")
     ET.SubElement(world, "geom", name="table", type="box", pos="0 0 -.021",
-                  size=".235 .235 .021", rgba=".83 .85 .86 1")
+                  size=f"{TABLE_HALF_M} {TABLE_HALF_M} .021", rgba=".83 .85 .86 1")
     ET.SubElement(world, "camera", name="active_overview", pos=".82 -.84 .66",
                   xyaxes=".735 .678 0 -.333 .361 .871", fovy="45")
     return ET.tostring(root, encoding="unicode")
@@ -98,18 +67,6 @@ def orientation(axis, roll=0.):
 
 class UR5ActiveTouchEnv(ActiveTouchEnv):
     """Position-controlled six joint UR5, with physical TacTip contacts."""
-    def __init__(self, *args, template=DEFAULT_TEMPLATE, **kwargs):
-        super().__init__(*args, **kwargs)
-        self.template = None if template is None else Path(template).resolve(strict=True)
-
-    def _make_model(self, *params):
-        root = ET.fromstring(template_text(self.template))
-        source = ET.fromstring(mjcf(*params))
-        src_world, world = source.find("worldbody"), root.find("worldbody")
-        world.find("geom[@name='table']").set("friction", src_world.find("geom").get("friction"))
-        world.append(src_world.find("body[@name='target']"))
-        return mj.MjModel.from_xml_string(ET.tostring(root, encoding="unicode"))
-
     def _setup_robot(self):
         self.site = self.model.site("tactip_tip_site").id
         joints = [self.model.joint(name).id for name in JOINTS]
@@ -165,12 +122,6 @@ class UR5ActiveTouchEnv(ActiveTouchEnv):
     def _command_xyz(self):
         return self.last_command
 
-    def _free_sample(self, axis):
-        return self._tcp()
-
-    def _probe_speed(self):
-        return .028
-
     def _begin_probe(self, axis):
         self.axis = axis
         self.oriented = False
@@ -187,7 +138,10 @@ class UR5ActiveTouchEnv(ActiveTouchEnv):
         return bool(self._pairs())
 
     def _forbidden_contact(self):
-        return bool(self._pairs() - {frozenset((self.tip,self.target))})
+        return any(not self._is_tip_target(pair) for pair in self._pairs())
+
+    def _is_tip_target(self, pair):
+        return self.tip in pair and not self.target_geoms.isdisjoint(pair)
 
     def _motion_fault(self):
         return self.failure is not None
@@ -200,15 +154,18 @@ class UR5ActiveTouchEnv(ActiveTouchEnv):
             scratch.qpos[self.q_indices] = (1-f)*q0+f*q1
             mj.mj_fwdPosition(self.model, scratch)
             for c in scratch.contact[:scratch.ncon]:
-                if self.target not in (c.geom1,c.geom2) and (
+                if self.target_geoms.isdisjoint((c.geom1,c.geom2)) and (
                         c.geom1 in self.arm_geoms or c.geom2 in self.arm_geoms):
                     return False
         return True
 
     def _actuate(self, q, listener):
         self.data.ctrl[:] = q
+        self.physics_accepted = self._advance_physics()
+        if not self.physics_accepted:
+            self.data.ctrl[:] = self.q_cmd
+            return True
         self.q_cmd = q.copy()
-        mj.mj_step(self.model, self.data)
         self.peak_joint_motion = max(self.peak_joint_motion, float(
             np.linalg.norm(self.data.qpos[self.q_indices] - self.route[0])))
         return listener is not None and listener()
@@ -216,15 +173,20 @@ class UR5ActiveTouchEnv(ActiveTouchEnv):
     def _segment(self, q, seconds, listener, goal=None):
         start = self.q_cmd.copy()
         delta = q - start
-        n = max(1, int(np.ceil(max(seconds, float(np.max(np.abs(delta)))/1.25) / DT)))
+        n = max(1, int(np.ceil(max(seconds, float(np.max(np.abs(delta)))/1.25) / PHYSICS_STEP_S)))
         xyz0 = self.last_command.copy()
         for k in range(1,n+1):
             f = k/n
+            previous = self.last_command
             if goal is not None:
                 self.last_command = xyz0 + f * (goal - xyz0)
             ctrl = start+f*delta
-            self.route.append(ctrl)
-            if self._actuate(ctrl, listener):
+            stop = self._actuate(ctrl, listener)
+            if self.physics_accepted:
+                self.route.append(ctrl)
+            else:
+                self.last_command = previous
+            if stop:
                 return True
         return False
 
@@ -256,7 +218,7 @@ class UR5ActiveTouchEnv(ActiveTouchEnv):
             return False
         start = self.last_command.copy()
         d = goal-start
-        count = max(1, int(np.ceil(np.linalg.norm(d)/.004)))
+        count = max(1, int(np.ceil(np.linalg.norm(d)/CARTESIAN_STEP_M)))
         for k in range(1,count+1):
             waypoint = start + k/count*d
             q = self._ik(waypoint, self.probe_quat, self.q_cmd)
@@ -269,16 +231,20 @@ class UR5ActiveTouchEnv(ActiveTouchEnv):
 
     def _retreat(self, start, above, transit_blocked):
         # Reverse exactly the executed command history, including a partial approach.
-        tolerated = self._pairs() - {frozenset((self.tip,self.target))}
+        tolerated = {pair for pair in self._pairs() if not self._is_tip_target(pair)}
         for q in reversed(self.route):
-            self._actuate(q, None)
-            pairs = self._pairs() - {frozenset((self.tip,self.target))}
+            if self._actuate(q, None):
+                self.failure = "retreat_guard"
+                return True
+            pairs = {pair for pair in self._pairs() if not self._is_tip_target(pair)}
             if pairs - tolerated:
                 self.failure = "retreat_collision"
                 return True
             tolerated &= pairs
         for _ in range(75):
-            self._actuate(self.route[0], None)
+            if self._actuate(self.route[0], None):
+                self.failure = "retreat_guard"
+                return True
         if self._transit_blocked() or np.linalg.norm(self._tcp()-PARK)>.012:
             self.failure = "retreat_tracking"
             return True
